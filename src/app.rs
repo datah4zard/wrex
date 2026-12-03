@@ -1,14 +1,34 @@
+use std::path::PathBuf;
+
 use crate::event::{AppEvent, Event, EventHandler};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::DefaultTerminal;
+use tokio::fs::File;
+
+/// Workspace.
+#[derive(Debug)]
+pub struct Workspace {
+    /// Number of bytes per line.
+    pub bytes_per_line: usize,
+    /// Path of the edited file.
+    pub filename: PathBuf,
+    /// Opened file.
+    pub file: File,
+    /// Opened file contents.
+    pub contents: Vec<u8>,
+    /// Cursor position within the workspace.
+    pub cursor: usize,
+}
 
 /// Application.
 #[derive(Debug)]
 pub struct App {
+    /// Currently active workspace index.
+    pub active_workspace: Option<usize>,
+    /// List of workspaces.
+    pub workspaces: Vec<Workspace>,
     /// Is the application running?
     pub running: bool,
-    /// Counter.
-    pub counter: u8,
     /// Event handler.
     pub events: EventHandler,
 }
@@ -17,7 +37,8 @@ impl Default for App {
     fn default() -> Self {
         Self {
             running: true,
-            counter: 0,
+            active_workspace: None,
+            workspaces: Vec::new(),
             events: EventHandler::new(),
         }
     }
@@ -29,10 +50,30 @@ impl App {
         Self::default()
     }
 
+    /// Opens a file, adding it as a new workspace.
+    pub async fn open_file(&mut self, filename: PathBuf, focus: bool) -> color_eyre::Result<()> {
+        let file = File::open(&filename).await?;
+        let contents = tokio::fs::read(&filename).await?;
+        let workspace = Workspace {
+            filename,
+            file,
+            contents,
+            cursor: 0,
+            bytes_per_line: 0,
+        };
+
+        self.workspaces.push(workspace);
+        if focus || self.active_workspace.is_none() {
+            self.active_workspace = Some(self.workspaces.len() - 1);
+        }
+
+        Ok(())
+    }
+
     /// Run the application's main loop.
     pub async fn run(mut self, mut terminal: DefaultTerminal) -> color_eyre::Result<()> {
         while self.running {
-            terminal.draw(|frame| frame.render_widget(&self, frame.area()))?;
+            terminal.draw(|frame| frame.render_widget(&mut self, frame.area()))?;
             match self.events.next().await? {
                 Event::Tick => self.tick(),
                 Event::Crossterm(event) => match event {
@@ -44,9 +85,50 @@ impl App {
                     _ => {}
                 },
                 Event::App(app_event) => match app_event {
-                    AppEvent::Increment => self.increment_counter(),
-                    AppEvent::Decrement => self.decrement_counter(),
                     AppEvent::Quit => self.quit(),
+                    AppEvent::NextWorkspace => {
+                        if let Some(active) = self.active_workspace {
+                            self.active_workspace = Some((active + 1) % self.workspaces.len());
+                        }
+                    }
+                    AppEvent::PreviousWorkspace => {
+                        if let Some(active) = self.active_workspace {
+                            self.active_workspace =
+                                Some((active + self.workspaces.len() - 1) % self.workspaces.len());
+                        }
+                    }
+                    AppEvent::NextByte => {
+                        if let Some(active) = self.active_workspace {
+                            let workspace = &mut self.workspaces[active];
+                            workspace.cursor = workspace.cursor.saturating_add(1);
+                            if workspace.cursor >= workspace.contents.len() {
+                                workspace.cursor = workspace.contents.len().saturating_sub(1);
+                            }
+                        }
+                    }
+                    AppEvent::PreviousByte => {
+                        if let Some(active) = self.active_workspace {
+                            let cursor = &mut self.workspaces[active].cursor;
+                            *cursor = cursor.saturating_sub(1);
+                        }
+                    }
+                    AppEvent::NextRow => {
+                        if let Some(active) = self.active_workspace {
+                            let workspace = &mut self.workspaces[active];
+                            workspace.cursor =
+                                workspace.cursor.saturating_add(workspace.bytes_per_line);
+                            if workspace.cursor >= workspace.contents.len() {
+                                workspace.cursor = workspace.contents.len().saturating_sub(1);
+                            }
+                        }
+                    }
+                    AppEvent::PreviousRow => {
+                        if let Some(active) = self.active_workspace {
+                            let workspace = &mut self.workspaces[active];
+                            workspace.cursor =
+                                workspace.cursor.saturating_sub(workspace.bytes_per_line);
+                        }
+                    }
                 },
             }
         }
@@ -60,9 +142,12 @@ impl App {
             KeyCode::Char('c' | 'C') if key_event.modifiers == KeyModifiers::CONTROL => {
                 self.events.send(AppEvent::Quit)
             }
-            KeyCode::Right => self.events.send(AppEvent::Increment),
-            KeyCode::Left => self.events.send(AppEvent::Decrement),
-            // Other handlers you could add here.
+            KeyCode::Tab => self.events.send(AppEvent::NextWorkspace),
+            KeyCode::BackTab => self.events.send(AppEvent::PreviousWorkspace),
+            KeyCode::Right => self.events.send(AppEvent::NextByte),
+            KeyCode::Left => self.events.send(AppEvent::PreviousByte),
+            KeyCode::Down => self.events.send(AppEvent::NextRow),
+            KeyCode::Up => self.events.send(AppEvent::PreviousRow),
             _ => {}
         }
         Ok(())
@@ -77,13 +162,5 @@ impl App {
     /// Set running to false to quit the application.
     pub fn quit(&mut self) {
         self.running = false;
-    }
-
-    pub fn increment_counter(&mut self) {
-        self.counter = self.counter.saturating_add(1);
-    }
-
-    pub fn decrement_counter(&mut self) {
-        self.counter = self.counter.saturating_sub(1);
     }
 }

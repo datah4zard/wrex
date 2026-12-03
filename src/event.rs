@@ -31,10 +31,18 @@ pub enum Event {
 /// You can extend this enum with your own custom events.
 #[derive(Clone, Debug)]
 pub enum AppEvent {
-    /// Increment the counter.
-    Increment,
-    /// Decrement the counter.
-    Decrement,
+    /// Cycle to the next workspace.
+    NextWorkspace,
+    /// Cycle to the previous workspace.
+    PreviousWorkspace,
+    /// Move the cursor to the next byte.
+    NextByte,
+    /// Move the cursor to the previous byte.
+    PreviousByte,
+    /// Move the cursor to the next row.
+    NextRow,
+    /// Move the cursor to the previous row.
+    PreviousRow,
     /// Quit the application.
     Quit,
 }
@@ -48,13 +56,19 @@ pub struct EventHandler {
     receiver: mpsc::UnboundedReceiver<Event>,
 }
 
-impl EventHandler {
-    /// Constructs a new instance of [`EventHandler`] and spawns a new thread to handle events.
-    pub fn new() -> Self {
+impl Default for EventHandler {
+    fn default() -> Self {
         let (sender, receiver) = mpsc::unbounded_channel();
         let actor = EventTask::new(sender.clone());
         tokio::spawn(async { actor.run().await });
         Self { sender, receiver }
+    }
+}
+
+impl EventHandler {
+    /// Constructs a new instance of [`EventHandler`] and spawns a new thread to handle events.
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Receives an event from the sender.
@@ -84,19 +98,19 @@ impl EventHandler {
     }
 }
 
-/// A thread that handles reading crossterm events and emitting tick events on a regular schedule.
+/// A task that handles reading crossterm events and emitting tick events on a regular schedule.
 struct EventTask {
     /// Event sender channel.
     sender: mpsc::UnboundedSender<Event>,
 }
 
 impl EventTask {
-    /// Constructs a new instance of [`EventThread`].
+    /// Constructs a new instance of [`EventTask`].
     fn new(sender: mpsc::UnboundedSender<Event>) -> Self {
         Self { sender }
     }
 
-    /// Runs the event thread.
+    /// Runs the event task.
     ///
     /// This function emits tick events at a fixed rate and polls for crossterm events in between.
     async fn run(self) -> color_eyre::Result<()> {
