@@ -1,6 +1,6 @@
 use ratatui::{
     buffer::Buffer,
-    layout::{Margin, Rect},
+    layout::{Constraint::Fill, Layout, Margin, Rect},
     style::{Color, Style, Stylize},
     text::{Line, Span},
     widgets::{Block, BorderType, Padding, Paragraph, Tabs, Widget, Wrap},
@@ -9,8 +9,38 @@ use ratatui::{
 use crate::app::App;
 use crate::app::Workspace;
 
+fn byte_to_color(byte: u8) -> Color {
+    match byte {
+        0x00 => Color::DarkGray,
+        0xFF => Color::White,
+        b => {
+            let c = b as char;
+            if c.is_ascii_alphanumeric() || c.is_ascii_punctuation() {
+                Color::LightBlue
+            } else if c.is_ascii_control() {
+                Color::LightRed
+            } else if c.is_ascii_whitespace() {
+                Color::LightGreen
+            } else {
+                Color::LightYellow
+            }
+        }
+    }
+}
+
 fn byte_to_hex(byte: u8) -> String {
     format!("{:02X}", byte)
+}
+
+fn byte_to_char(byte: u8) -> String {
+    let c = byte as char;
+    if c.is_ascii_alphanumeric() || c.is_ascii_punctuation() {
+        c.to_string()
+    } else if c.is_ascii_whitespace() && !c.is_ascii_control() {
+        String::from(" ")
+    } else {
+        String::from(".")
+    }
 }
 
 impl Widget for &mut App {
@@ -43,79 +73,122 @@ impl Widget for &mut App {
 impl Widget for &mut Workspace {
     /// Renders the workspace.
     fn render(self, area: Rect, buf: &mut Buffer) {
-        let mut block = Block::bordered()
-            .padding(Padding::horizontal(1))
-            .border_type(BorderType::Rounded);
+        let layout = Layout::horizontal([Fill(33), Fill(12)]);
+        let [hex_area, ascii_area] = layout.areas(area);
+        render_hex(self, hex_area, buf);
+        render_ascii(self, ascii_area, buf);
+    }
+}
 
-        if let Some(row) = self.cursor.checked_div(self.bytes_per_line) {
-            block = block
-                .title_alignment(ratatui::layout::Alignment::Right)
-                .title_bottom(format!("({}, {})", row, self.cursor % self.bytes_per_line));
-        }
+fn render_hex(ws: &mut Workspace, area: Rect, buf: &mut Buffer) {
+    let block = Block::bordered()
+        .padding(Padding::horizontal(1))
+        .border_type(BorderType::Rounded);
 
-        let available = block.inner(area);
-        block.render(area, buf);
-        let mut available_width = available.width as usize;
-        if available_width == 0 {
-            return;
-        }
+    let available = block.inner(area);
+    block.render(area, buf);
+    let mut available_width = available.width as usize;
+    if available_width == 0 {
+        return;
+    }
 
-        let file_size = self.contents.len();
+    let file_size = ws.contents.len();
 
-        // number of hex characters needed to represent the file size
-        // with padding and spacing included
-        // TODO calc once and cache
-        let num_hex_chars = format!("{:X}", file_size).len();
-        available_width = available_width.saturating_sub(num_hex_chars + 2); // account for ": " after hex
-        if available_width == 0 {
-            return;
-        }
+    // number of hex characters needed to represent the file size
+    // with padding and spacing included
+    // TODO calc once and cache
+    let num_hex_chars = format!("{:X}", file_size).len();
+    available_width = available_width.saturating_sub(num_hex_chars + 2); // account for ": " after hex
+    if available_width == 0 {
+        return;
+    }
 
-        self.bytes_per_line = (available_width + 1) / 3;
-        if self.bytes_per_line == 0 {
-            return;
-        }
+    ws.bytes_per_line = (available_width + 1) / 3;
+    if ws.bytes_per_line == 0 {
+        return;
+    }
 
-        let lines = self
-            .contents
-            .chunks(self.bytes_per_line)
-            .collect::<Vec<_>>();
+    let lines = ws.contents.chunks(ws.bytes_per_line).collect::<Vec<_>>();
+    let text = lines
+        .iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let addr = format!(
+                "{:0width$X}: ",
+                i * ws.bytes_per_line,
+                width = num_hex_chars
+            );
 
-        let text = lines
-            .iter()
-            .enumerate()
-            .map(|(i, line)| {
-                let addr = format!(
-                    "{:0width$X}: ",
-                    i * self.bytes_per_line,
-                    width = num_hex_chars
-                );
-                let addr_span = Span::styled(addr, Style::default().fg(Color::Yellow));
-                let mut spans = vec![addr_span];
+            let addr_span = Span::styled(addr, Style::default().fg(Color::Yellow));
+            let mut spans = vec![addr_span];
 
-                for (j, b) in line.iter().enumerate() {
-                    if j > 0 {
-                        spans.push(Span::raw(" "));
-                    }
-
-                    let span = if self.cursor == i * self.bytes_per_line + j {
-                        Span::styled(byte_to_hex(*b), Style::default().bg(Color::Blue))
-                    } else {
-                        Span::from(byte_to_hex(*b))
-                    };
-
-                    spans.push(span);
+            for (j, &b) in line.iter().enumerate() {
+                if j > 0 {
+                    spans.push(Span::raw(" "));
                 }
 
-                Line::from(spans)
-            })
-            .collect::<Vec<_>>();
+                let rep = byte_to_hex(b);
+                let color = byte_to_color(b);
+                let span = if ws.cursor == i * ws.bytes_per_line + j {
+                    Span::styled(rep, Style::default().bg(color).fg(Color::Black).bold())
+                } else {
+                    Span::styled(rep, Style::default().fg(color))
+                };
 
-        let paragraph = Paragraph::new(text)
-            .wrap(Wrap { trim: true })
-            .fg(Color::Cyan)
-            .bg(Color::Black);
+                spans.push(span);
+            }
 
-        paragraph.render(available, buf);
+            Line::from(spans)
+        })
+        .collect::<Vec<_>>();
+
+    let paragraph = Paragraph::new(text)
+        .wrap(Wrap { trim: true })
+        .bg(Color::Black);
+
+    paragraph.render(available, buf);
+}
+
+fn render_ascii(ws: &mut Workspace, area: Rect, buf: &mut Buffer) {
+    let block = Block::bordered()
+        .padding(Padding::horizontal(1))
+        .border_type(BorderType::Rounded)
+        .title_alignment(ratatui::layout::Alignment::Left)
+        .title_bottom(format!(" 0x{:X} ", ws.cursor));
+
+    let available = block.inner(area);
+    block.render(area, buf);
+
+    let available_width = available.width as usize;
+    if ws.bytes_per_line > available_width {
+        return;
     }
+
+    let lines = ws.contents.chunks(ws.bytes_per_line).collect::<Vec<_>>();
+    let text = lines
+        .iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let mut spans = vec![];
+            for (j, &b) in line.iter().enumerate() {
+                let rep = byte_to_char(b);
+                let color = byte_to_color(b);
+                let span = if ws.cursor == i * ws.bytes_per_line + j {
+                    Span::styled(rep, Style::default().bg(color).fg(Color::Black).bold())
+                } else {
+                    Span::styled(rep, Style::default().fg(color))
+                };
+
+                spans.push(span)
+            }
+
+            Line::from(spans)
+        })
+        .collect::<Vec<_>>();
+
+    let paragraph = Paragraph::new(text)
+        .wrap(Wrap { trim: true })
+        .bg(Color::Black);
+
+    paragraph.render(available, buf);
 }
