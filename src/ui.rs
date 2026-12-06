@@ -14,17 +14,17 @@ use crate::app::Workspace;
 fn byte_to_color(byte: u8) -> Color {
     match byte {
         0x00 => Color::DarkGray,
-        0xFF => Color::White,
+        0xFF => Color::Gray,
         b => {
             let c = b as char;
             if c.is_ascii_alphanumeric() || c.is_ascii_punctuation() {
-                Color::LightBlue
+                Color::Blue
             } else if c.is_ascii_control() {
-                Color::LightRed
+                Color::Red
             } else if c.is_ascii_whitespace() {
-                Color::LightGreen
+                Color::Green
             } else {
-                Color::LightYellow
+                Color::Yellow
             }
         }
     }
@@ -159,7 +159,7 @@ fn render_hex(ws: &mut Workspace, mut area: Rect, buf: &mut Buffer) -> Option<u1
         return None;
     }
 
-    let file_size = ws.contents.len();
+    let file_size = ws.file_len();
 
     // number of hex characters needed to represent the file size
     // with padding and spacing included
@@ -182,19 +182,16 @@ fn render_hex(ws: &mut Workspace, mut area: Rect, buf: &mut Buffer) -> Option<u1
     let pg_area = block.inner(area);
     block.render(area, buf);
 
-    let text = Text::from_iter(ws.contents.chunks(ws.bytes_per_line).enumerate().map(
+    let cursor = ws.cursor;
+    let text = Text::from_iter(ws.contents().chunks(bytes_per_line).enumerate().map(
         |(i, line)| {
-            let addr = format!(
-                "{:0width$X}: ",
-                i * ws.bytes_per_line,
-                width = num_hex_chars
-            );
+            let addr = format!("{:0width$X}: ", i * bytes_per_line, width = num_hex_chars);
 
             let addr_span = Span::styled(addr, Style::default().fg(Color::Yellow));
             let byte_spans = line.iter().enumerate().flat_map(|(j, &b)| {
                 let rep = byte_to_hex(b);
                 let color = byte_to_color(b);
-                let span = if ws.cursor == i * ws.bytes_per_line + j {
+                let span = if cursor == i * bytes_per_line + j {
                     Span::styled(rep, Style::default().bg(color).fg(Color::Black).bold())
                 } else {
                     Span::styled(rep, Style::default().fg(color))
@@ -232,19 +229,25 @@ fn render_ascii(ws: &mut Workspace, mut area: Rect, buf: &mut Buffer) -> Option<
     let pg_area = block.inner(area);
     block.render(area, buf);
 
-    let text = Text::from_iter(ws.contents.chunks(ws.bytes_per_line).enumerate().map(
-        |(i, line)| {
-            Line::from_iter(line.iter().enumerate().map(|(j, &b)| {
-                let rep = byte_to_char(b);
-                let color = byte_to_color(b);
-                if ws.cursor == i * ws.bytes_per_line + j {
-                    Span::styled(rep, Style::default().bg(color).fg(Color::Black).bold())
-                } else {
-                    Span::styled(rep, Style::default().fg(color))
-                }
-            }))
-        },
-    ));
+    let bytes_per_line = ws.bytes_per_line;
+    let cursor = ws.cursor;
+    let contents = ws.contents();
+    let text = Text::from_iter(
+        contents
+            .chunks(bytes_per_line)
+            .enumerate()
+            .map(|(i, line)| {
+                Line::from_iter(line.iter().enumerate().map(|(j, &b)| {
+                    let rep = byte_to_char(b);
+                    let color = byte_to_color(b);
+                    if cursor == i * bytes_per_line + j {
+                        Span::styled(rep, Style::default().bg(color).fg(Color::Black).bold())
+                    } else {
+                        Span::styled(rep, Style::default().fg(color))
+                    }
+                }))
+            }),
+    );
 
     let paragraph = Paragraph::new(text).bg(Color::Black);
 
@@ -270,33 +273,42 @@ fn render_minimap(ws: &mut Workspace, area: Rect, buf: &mut Buffer) {
         return;
     }
 
+    let buffer_offset = ws.contents_offset();
+    let cursor = ws.cursor;
+
     // each spot covers a proportional (possibly fractional) slice of the line
-    let text = Text::from_iter(ws.contents.chunks(bytes_per_line).map(|line| {
-        Line::from_iter((0..spots_per_line).map_while(|s| {
-            let start = s * bytes_per_line / spots_per_line;
-            let end = ((s + 1) * bytes_per_line / spots_per_line).max(start + 1);
-            let chunk = line.get(start..end.min(line.len()))?;
-            if chunk.is_empty() {
-                return None;
-            }
+    let text = Text::from_iter(ws.contents().chunks(bytes_per_line).enumerate().map(
+        |(line_number, line)| {
+            Line::from_iter((0..spots_per_line).map_while(|s| {
+                let start = s * bytes_per_line / spots_per_line;
+                let end = ((s + 1) * bytes_per_line / spots_per_line).max(start + 1);
+                let chunk = line.get(start..end.min(line.len()))?;
+                if chunk.is_empty() {
+                    return None;
+                }
 
-            let colors = chunk.iter().fold(HashMap::new(), |mut acc, &b| {
-                let c = byte_to_color(b);
-                *acc.entry(c).or_insert(0) += 1;
-                acc
-            });
+                let colors = chunk.iter().fold(HashMap::new(), |mut acc, &b| {
+                    let c = byte_to_color(b);
+                    *acc.entry(c).or_insert(0) += 1;
+                    acc
+                });
 
-            let mode_color = chunk
-                .iter()
-                .filter(|b| **b != 0)
-                .map(|&b| byte_to_color(b))
-                .max_by_key(|c| colors[c])
-                .unwrap_or(Color::Black)
-                .darken();
+                let mut mode_color = chunk
+                    .iter()
+                    .map(|&b| byte_to_color(b))
+                    .max_by_key(|c| colors[c])
+                    .unwrap();
 
-            Some(Span::styled(" ", Style::default().bg(mode_color)))
-        }))
-    }));
+                let byte_start = buffer_offset + line_number * bytes_per_line + start;
+                let byte_end = buffer_offset + line_number * bytes_per_line + end;
+                if cursor >= byte_start && cursor < byte_end {
+                    mode_color = mode_color.lighten();
+                }
+
+                Some(Span::styled(" ", Style::default().bg(mode_color)))
+            }))
+        },
+    ));
 
     let pg_area = block.inner(area);
     block.render(area, buf);
