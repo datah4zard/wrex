@@ -1,9 +1,23 @@
-use std::path::PathBuf;
+use std::{fs::Metadata, io::SeekFrom, path::PathBuf};
 
 use crate::event::{AppEvent, Event, EventHandler};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::DefaultTerminal;
-use tokio::fs::File;
+use tokio::{
+    fs::File,
+    io::{AsyncReadExt as _, AsyncSeekExt as _},
+};
+
+const BUFFER_SIZE: usize = 4096;
+
+/// Buffer.
+#[derive(Debug)]
+struct Buffer {
+    /// Content buffer offset within the file.
+    offset: usize,
+    /// Content buffer.
+    data: [u8; BUFFER_SIZE],
+}
 
 /// Workspace.
 #[derive(Debug)]
@@ -12,12 +26,64 @@ pub struct Workspace {
     pub bytes_per_line: usize,
     /// Path of the edited file.
     pub filename: PathBuf,
+    /// Metadata of the edited file at open.
+    pub metadata: Metadata,
     /// Opened file.
     pub file: File,
-    /// Opened file contents.
-    pub contents: Vec<u8>,
-    /// Cursor position within the workspace.
+    /// Content buffer.
+    buffer: Option<Buffer>,
+    /// Cursor position within the file.
     pub cursor: usize,
+}
+
+impl Workspace {
+    pub fn file_len(&self) -> usize {
+        self.metadata.len() as usize
+    }
+
+    async fn navigate_to(&mut self, offset: usize) {
+        let buffer_offset = offset.saturating_sub(offset % BUFFER_SIZE);
+        if self
+            .buffer
+            .as_ref()
+            .is_none_or(|buf| buf.offset != buffer_offset)
+        {
+            self.file
+                .seek(SeekFrom::Start(buffer_offset as u64))
+                .await
+                .unwrap();
+
+            let len = self.file_len();
+            let mut data = [0; BUFFER_SIZE];
+            if buffer_offset + BUFFER_SIZE > len {
+                self.file
+                    .read_exact(&mut data[..len - buffer_offset])
+                    .await
+                    .unwrap();
+            } else {
+                self.file.read_exact(&mut data).await.unwrap();
+            }
+
+            self.buffer = Some(Buffer {
+                offset: buffer_offset,
+                data,
+            });
+        }
+        self.cursor = offset;
+    }
+
+    pub fn contents_offset(&self) -> usize {
+        self.buffer.as_ref().unwrap().offset
+    }
+
+    pub fn contents(&mut self) -> &[u8] {
+        let buffer = self.buffer.as_ref().unwrap();
+        if buffer.offset + BUFFER_SIZE > self.file_len() {
+            &buffer.data[..self.file_len() - buffer.offset]
+        } else {
+            &buffer.data
+        }
+    }
 }
 
 /// Application.
@@ -53,14 +119,16 @@ impl App {
     /// Opens a file, adding it as a new workspace.
     pub async fn open_file(&mut self, filename: PathBuf, focus: bool) -> color_eyre::Result<()> {
         let file = File::open(&filename).await?;
-        let contents = tokio::fs::read(&filename).await?;
-        let workspace = Workspace {
+        let metadata = tokio::fs::metadata(&filename).await?;
+        let mut workspace = Workspace {
             filename,
+            metadata,
             file,
-            contents,
             cursor: 0,
+            buffer: None,
             bytes_per_line: 0,
         };
+        workspace.navigate_to(0).await;
 
         self.workspaces.push(workspace);
         if focus || self.active_workspace.is_none() {
@@ -99,33 +167,36 @@ impl App {
                     AppEvent::NextByte => {
                         if let Some(active) = self.active_workspace {
                             let workspace = &mut self.workspaces[active];
-                            workspace.cursor = workspace.cursor.saturating_add(1);
-                            if workspace.cursor >= workspace.contents.len() {
-                                workspace.cursor = workspace.contents.len().saturating_sub(1);
+                            let mut target = workspace.cursor.saturating_add(1);
+                            if target >= workspace.file_len() {
+                                target = workspace.file_len().saturating_sub(1);
                             }
+                            workspace.navigate_to(target).await;
                         }
                     }
                     AppEvent::PreviousByte => {
                         if let Some(active) = self.active_workspace {
-                            let cursor = &mut self.workspaces[active].cursor;
-                            *cursor = cursor.saturating_sub(1);
+                            let workspace = &mut self.workspaces[active];
+                            let target = workspace.cursor.saturating_sub(1);
+                            workspace.navigate_to(target).await;
                         }
                     }
                     AppEvent::NextRow => {
                         if let Some(active) = self.active_workspace {
                             let workspace = &mut self.workspaces[active];
-                            workspace.cursor =
+                            let mut target =
                                 workspace.cursor.saturating_add(workspace.bytes_per_line);
-                            if workspace.cursor >= workspace.contents.len() {
-                                workspace.cursor = workspace.contents.len().saturating_sub(1);
+                            if target >= workspace.file_len() {
+                                target = workspace.file_len().saturating_sub(1);
                             }
+                            workspace.navigate_to(target).await;
                         }
                     }
                     AppEvent::PreviousRow => {
                         if let Some(active) = self.active_workspace {
                             let workspace = &mut self.workspaces[active];
-                            workspace.cursor =
-                                workspace.cursor.saturating_sub(workspace.bytes_per_line);
+                            let target = workspace.cursor.saturating_sub(workspace.bytes_per_line);
+                            workspace.navigate_to(target).await;
                         }
                     }
                 },
