@@ -30,6 +30,48 @@ fn byte_to_color(byte: u8) -> Color {
     }
 }
 
+#[allow(dead_code)]
+trait Shade {
+    fn darken(&self) -> Color;
+    fn lighten(&self) -> Color;
+}
+
+impl Shade for Color {
+    fn darken(&self) -> Color {
+        match self {
+            Color::DarkGray => Color::Black,
+            Color::White => Color::Gray,
+            Color::Gray => Color::DarkGray,
+            //
+            Color::LightRed => Color::Red,
+            Color::LightGreen => Color::Green,
+            Color::LightYellow => Color::Yellow,
+            Color::LightBlue => Color::Blue,
+            Color::LightMagenta => Color::Magenta,
+            Color::LightCyan => Color::Cyan,
+            //
+            _ => *self,
+        }
+    }
+
+    fn lighten(&self) -> Color {
+        match self {
+            Color::Black => Color::DarkGray,
+            Color::Gray => Color::White,
+            Color::DarkGray => Color::Gray,
+            //
+            Color::Red => Color::LightRed,
+            Color::Green => Color::LightGreen,
+            Color::Yellow => Color::LightYellow,
+            Color::Blue => Color::LightBlue,
+            Color::Magenta => Color::LightMagenta,
+            Color::Cyan => Color::LightCyan,
+            //
+            _ => *self,
+        }
+    }
+}
+
 fn byte_to_hex(byte: u8) -> String {
     format!("{:02X}", byte)
 }
@@ -62,7 +104,7 @@ impl Widget for &mut App {
         )
         .select(self.active_workspace)
         .block(Block::default().borders(Borders::NONE))
-        .highlight_style(Style::default().bg(Color::Yellow));
+        .highlight_style(Style::default().bg(Color::Yellow).fg(Color::Black).bold());
 
         let tabs_area = Rect {
             height: area.height.min(1),
@@ -101,8 +143,15 @@ fn render_hex(ws: &mut Workspace, mut area: Rect, buf: &mut Buffer) -> Option<u1
     let block = Block::bordered()
         .padding(Padding::horizontal(1))
         .border_type(BorderType::Rounded)
-        .title_alignment(Alignment::Right)
-        .title_bottom(format!(" 0x{:X} ", ws.cursor));
+        .title_bottom(
+            Line::from(format!(
+                " {} v{} ",
+                env!("CARGO_PKG_NAME"),
+                env!("CARGO_PKG_VERSION")
+            ))
+            .left_aligned(),
+        )
+        .title_bottom(Line::from(format!(" 0x{:X} ", ws.cursor)).right_aligned());
 
     let available = block.inner(area);
     let mut available_width = available.width as usize;
@@ -242,7 +291,8 @@ fn render_minimap(ws: &mut Workspace, area: Rect, buf: &mut Buffer) {
                 .filter(|b| **b != 0)
                 .map(|&b| byte_to_color(b))
                 .max_by_key(|c| colors[c])
-                .unwrap_or(Color::Black);
+                .unwrap_or(Color::Black)
+                .darken();
 
             Some(Span::styled(" ", Style::default().bg(mode_color)))
         }))
