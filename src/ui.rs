@@ -1,9 +1,11 @@
+use std::{collections::HashMap, iter};
+
 use ratatui::{
     buffer::Buffer,
-    layout::{Constraint::Fill, Layout, Margin, Rect},
+    layout::{Alignment, Margin, Rect},
     style::{Color, Style, Stylize},
-    text::{Line, Span},
-    widgets::{Block, BorderType, Padding, Paragraph, Tabs, Widget, Wrap},
+    text::{Line, Span, Text},
+    widgets::{Block, BorderType, Borders, Padding, Paragraph, Tabs, Widget},
 };
 
 use crate::app::App;
@@ -59,8 +61,8 @@ impl Widget for &mut App {
                 .collect::<Vec<_>>(),
         )
         .select(self.active_workspace)
-        .block(Block::default().borders(ratatui::widgets::Borders::NONE))
-        .highlight_style(ratatui::style::Style::default().bg(Color::Yellow));
+        .block(Block::default().borders(Borders::NONE))
+        .highlight_style(Style::default().bg(Color::Yellow));
 
         let tabs_area = Rect {
             height: area.height.min(1),
@@ -73,23 +75,39 @@ impl Widget for &mut App {
 impl Widget for &mut Workspace {
     /// Renders the workspace.
     fn render(self, area: Rect, buf: &mut Buffer) {
-        let layout = Layout::horizontal([Fill(33), Fill(12)]);
-        let [hex_area, ascii_area] = layout.areas(area);
-        render_hex(self, hex_area, buf);
-        render_ascii(self, ascii_area, buf);
+        if let Some(available_width) = render_hex(self, area, buf)
+            && available_width > 0
+        {
+            let ascii_area = Rect {
+                x: area.width - available_width,
+                width: available_width,
+                ..area
+            };
+            if let Some(available_width) = render_ascii(self, ascii_area, buf)
+                && available_width > 0
+            {
+                let minimap_area = Rect {
+                    x: area.width - available_width,
+                    width: available_width,
+                    ..area
+                };
+                render_minimap(self, minimap_area, buf);
+            }
+        }
     }
 }
 
-fn render_hex(ws: &mut Workspace, area: Rect, buf: &mut Buffer) {
+fn render_hex(ws: &mut Workspace, mut area: Rect, buf: &mut Buffer) -> Option<u16> {
     let block = Block::bordered()
         .padding(Padding::horizontal(1))
-        .border_type(BorderType::Rounded);
+        .border_type(BorderType::Rounded)
+        .title_alignment(Alignment::Right)
+        .title_bottom(format!(" 0x{:X} ", ws.cursor));
 
     let available = block.inner(area);
-    block.render(area, buf);
     let mut available_width = available.width as usize;
     if available_width == 0 {
-        return;
+        return None;
     }
 
     let file_size = ws.contents.len();
@@ -100,19 +118,23 @@ fn render_hex(ws: &mut Workspace, area: Rect, buf: &mut Buffer) {
     let num_hex_chars = format!("{:X}", file_size).len();
     available_width = available_width.saturating_sub(num_hex_chars + 2); // account for ": " after hex
     if available_width == 0 {
-        return;
+        return None;
     }
 
-    ws.bytes_per_line = (available_width + 1) / 3;
+    let max_bytes_per_line = (available_width + 1) / 3;
+    let bytes_per_line = 1 << max_bytes_per_line.ilog2() as usize;
+    ws.bytes_per_line = bytes_per_line;
     if ws.bytes_per_line == 0 {
-        return;
+        return None;
     }
 
-    let lines = ws.contents.chunks(ws.bytes_per_line).collect::<Vec<_>>();
-    let text = lines
-        .iter()
-        .enumerate()
-        .map(|(i, line)| {
+    available_width = available_width.saturating_sub(bytes_per_line * 3 - 1);
+    area.width -= available_width as u16;
+    let pg_area = block.inner(area);
+    block.render(area, buf);
+
+    let text = Text::from_iter(ws.contents.chunks(ws.bytes_per_line).enumerate().map(
+        |(i, line)| {
             let addr = format!(
                 "{:0width$X}: ",
                 i * ws.bytes_per_line,
@@ -120,13 +142,7 @@ fn render_hex(ws: &mut Workspace, area: Rect, buf: &mut Buffer) {
             );
 
             let addr_span = Span::styled(addr, Style::default().fg(Color::Yellow));
-            let mut spans = vec![addr_span];
-
-            for (j, &b) in line.iter().enumerate() {
-                if j > 0 {
-                    spans.push(Span::raw(" "));
-                }
-
+            let byte_spans = line.iter().enumerate().flat_map(|(j, &b)| {
                 let rep = byte_to_hex(b);
                 let color = byte_to_color(b);
                 let span = if ws.cursor == i * ws.bytes_per_line + j {
@@ -135,60 +151,106 @@ fn render_hex(ws: &mut Workspace, area: Rect, buf: &mut Buffer) {
                     Span::styled(rep, Style::default().fg(color))
                 };
 
-                spans.push(span);
-            }
+                (j > 0)
+                    .then(|| Span::raw(" "))
+                    .into_iter()
+                    .chain(iter::once(span))
+            });
 
-            Line::from(spans)
-        })
-        .collect::<Vec<_>>();
+            Line::from_iter(iter::once(addr_span).chain(byte_spans))
+        },
+    ));
 
-    let paragraph = Paragraph::new(text)
-        .wrap(Wrap { trim: true })
-        .bg(Color::Black);
+    let paragraph = Paragraph::new(text).bg(Color::Black);
 
-    paragraph.render(available, buf);
+    paragraph.render(pg_area, buf);
+    Some(available_width as u16)
 }
 
-fn render_ascii(ws: &mut Workspace, area: Rect, buf: &mut Buffer) {
+fn render_ascii(ws: &mut Workspace, mut area: Rect, buf: &mut Buffer) -> Option<u16> {
     let block = Block::bordered()
         .padding(Padding::horizontal(1))
-        .border_type(BorderType::Rounded)
-        .title_alignment(ratatui::layout::Alignment::Left)
-        .title_bottom(format!(" 0x{:X} ", ws.cursor));
+        .border_type(BorderType::Rounded);
 
     let available = block.inner(area);
-    block.render(area, buf);
-
-    let available_width = available.width as usize;
-    if ws.bytes_per_line > available_width {
-        return;
+    let mut available_width = available.width as usize;
+    available_width = available_width.saturating_sub(ws.bytes_per_line);
+    if available_width == 0 {
+        return None;
     }
 
-    let lines = ws.contents.chunks(ws.bytes_per_line).collect::<Vec<_>>();
-    let text = lines
-        .iter()
-        .enumerate()
-        .map(|(i, line)| {
-            let mut spans = vec![];
-            for (j, &b) in line.iter().enumerate() {
+    area.width -= available_width as u16;
+    let pg_area = block.inner(area);
+    block.render(area, buf);
+
+    let text = Text::from_iter(ws.contents.chunks(ws.bytes_per_line).enumerate().map(
+        |(i, line)| {
+            Line::from_iter(line.iter().enumerate().map(|(j, &b)| {
                 let rep = byte_to_char(b);
                 let color = byte_to_color(b);
-                let span = if ws.cursor == i * ws.bytes_per_line + j {
+                if ws.cursor == i * ws.bytes_per_line + j {
                     Span::styled(rep, Style::default().bg(color).fg(Color::Black).bold())
                 } else {
                     Span::styled(rep, Style::default().fg(color))
-                };
+                }
+            }))
+        },
+    ));
 
-                spans.push(span)
+    let paragraph = Paragraph::new(text).bg(Color::Black);
+
+    paragraph.render(pg_area, buf);
+    Some(available_width as u16)
+}
+
+fn render_minimap(ws: &mut Workspace, area: Rect, buf: &mut Buffer) {
+    let block = Block::bordered()
+        .padding(Padding::horizontal(1))
+        .border_type(BorderType::Rounded)
+        .title_alignment(Alignment::Left);
+
+    let available = block.inner(area);
+    let available_width = available.width as usize;
+    if available_width == 0 {
+        return;
+    }
+
+    let spots_per_line = available_width;
+    let bytes_per_line = ws.bytes_per_line;
+    if bytes_per_line == 0 {
+        return;
+    }
+
+    // each spot covers a proportional (possibly fractional) slice of the line
+    let text = Text::from_iter(ws.contents.chunks(bytes_per_line).map(|line| {
+        Line::from_iter((0..spots_per_line).map_while(|s| {
+            let start = s * bytes_per_line / spots_per_line;
+            let end = ((s + 1) * bytes_per_line / spots_per_line).max(start + 1);
+            let chunk = line.get(start..end.min(line.len()))?;
+            if chunk.is_empty() {
+                return None;
             }
 
-            Line::from(spans)
-        })
-        .collect::<Vec<_>>();
+            let colors = chunk.iter().fold(HashMap::new(), |mut acc, &b| {
+                let c = byte_to_color(b);
+                *acc.entry(c).or_insert(0) += 1;
+                acc
+            });
 
-    let paragraph = Paragraph::new(text)
-        .wrap(Wrap { trim: true })
-        .bg(Color::Black);
+            let mode_color = chunk
+                .iter()
+                .filter(|b| **b != 0)
+                .map(|&b| byte_to_color(b))
+                .max_by_key(|c| colors[c])
+                .unwrap_or(Color::Black);
 
-    paragraph.render(available, buf);
+            Some(Span::styled(" ", Style::default().bg(mode_color)))
+        }))
+    }));
+
+    let pg_area = block.inner(area);
+    block.render(area, buf);
+    let paragraph = Paragraph::new(text).bg(Color::Black);
+
+    paragraph.render(pg_area, buf);
 }
