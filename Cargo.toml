@@ -1,6 +1,6 @@
 [package]
 name = "wrex"
-version = "0.1.3"
+version = "0.1.4"
 description = "A terminal hex editor built with Ratatui"
 authors = ["Gent Semaj <me@datah4zard.dev>"]
 license = "AGPL-3.0-or-later"
