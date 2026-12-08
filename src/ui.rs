@@ -8,8 +8,8 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Padding, Paragraph, Tabs, Widget},
 };
 
-use crate::app::App;
 use crate::app::Workspace;
+use crate::app::{App, View};
 
 fn byte_to_color(byte: u8) -> Color {
     match byte {
@@ -22,7 +22,7 @@ fn byte_to_color(byte: u8) -> Color {
             } else if c.is_ascii_control() {
                 Color::Red
             } else if c.is_ascii_whitespace() {
-                Color::Green
+                Color::Cyan
             } else {
                 Color::Yellow
             }
@@ -125,6 +125,7 @@ impl Widget for &mut Workspace {
                 width: available_width,
                 ..area
             };
+
             if let Some(available_width) = render_ascii(self, ascii_area, buf)
                 && available_width > 0
             {
@@ -172,8 +173,7 @@ fn render_hex(ws: &mut Workspace, mut area: Rect, buf: &mut Buffer) -> Option<u1
 
     let max_bytes_per_line = (available_width + 1) / 3;
     let bytes_per_line = 1 << max_bytes_per_line.ilog2() as usize;
-    ws.bytes_per_line = bytes_per_line;
-    if ws.bytes_per_line == 0 {
+    if bytes_per_line == 0 {
         return None;
     }
 
@@ -182,16 +182,29 @@ fn render_hex(ws: &mut Workspace, mut area: Rect, buf: &mut Buffer) -> Option<u1
     let pg_area = block.inner(area);
     block.render(area, buf);
 
-    let cursor = ws.cursor;
-    let text = Text::from_iter(ws.contents().chunks(bytes_per_line).enumerate().map(
-        |(i, line)| {
-            let addr = format!("{:0width$X}: ", i * bytes_per_line, width = num_hex_chars);
+    let view_offset = ws.view_offset();
+    let view = View {
+        width: bytes_per_line,
+        height: available.height as usize,
+        offset: view_offset,
+    };
 
+    ws.view = Some(view);
+
+    let cursor = ws.cursor;
+    let visible_bytes = ws.visible_bytes();
+    let text = Text::from_iter(visible_bytes.chunks(bytes_per_line).enumerate().map(
+        |(i, line)| {
+            let addr = format!(
+                "{:0width$X}: ",
+                view_offset + i * bytes_per_line,
+                width = num_hex_chars
+            );
             let addr_span = Span::styled(addr, Style::default().fg(Color::Yellow));
             let byte_spans = line.iter().enumerate().flat_map(|(j, &b)| {
                 let rep = byte_to_hex(b);
                 let color = byte_to_color(b);
-                let span = if cursor == i * bytes_per_line + j {
+                let span = if cursor == view_offset + i * bytes_per_line + j {
                     Span::styled(rep, Style::default().bg(color).fg(Color::Black).bold())
                 } else {
                     Span::styled(rep, Style::default().fg(color))
@@ -208,19 +221,19 @@ fn render_hex(ws: &mut Workspace, mut area: Rect, buf: &mut Buffer) -> Option<u1
     ));
 
     let paragraph = Paragraph::new(text).bg(Color::Black);
-
     paragraph.render(pg_area, buf);
+
     Some(available_width as u16)
 }
 
-fn render_ascii(ws: &mut Workspace, mut area: Rect, buf: &mut Buffer) -> Option<u16> {
+fn render_ascii(ws: &Workspace, mut area: Rect, buf: &mut Buffer) -> Option<u16> {
     let block = Block::bordered()
         .padding(Padding::horizontal(1))
         .border_type(BorderType::Rounded);
 
     let available = block.inner(area);
     let mut available_width = available.width as usize;
-    available_width = available_width.saturating_sub(ws.bytes_per_line);
+    available_width = available_width.saturating_sub(ws.bytes_per_line());
     if available_width == 0 {
         return None;
     }
@@ -229,33 +242,31 @@ fn render_ascii(ws: &mut Workspace, mut area: Rect, buf: &mut Buffer) -> Option<
     let pg_area = block.inner(area);
     block.render(area, buf);
 
-    let bytes_per_line = ws.bytes_per_line;
+    let bytes_per_line = ws.bytes_per_line();
     let cursor = ws.cursor;
-    let contents = ws.contents();
-    let text = Text::from_iter(
-        contents
-            .chunks(bytes_per_line)
-            .enumerate()
-            .map(|(i, line)| {
-                Line::from_iter(line.iter().enumerate().map(|(j, &b)| {
-                    let rep = byte_to_char(b);
-                    let color = byte_to_color(b);
-                    if cursor == i * bytes_per_line + j {
-                        Span::styled(rep, Style::default().bg(color).fg(Color::Black).bold())
-                    } else {
-                        Span::styled(rep, Style::default().fg(color))
-                    }
-                }))
-            }),
-    );
+    let view_offset = ws.view_offset();
+    let visible_bytes = ws.visible_bytes();
+    let text = Text::from_iter(visible_bytes.chunks(bytes_per_line).enumerate().map(
+        |(i, line)| {
+            Line::from_iter(line.iter().enumerate().map(|(j, &b)| {
+                let rep = byte_to_char(b);
+                let color = byte_to_color(b);
+                if cursor == view_offset + i * bytes_per_line + j {
+                    Span::styled(rep, Style::default().bg(color).fg(Color::Black).bold())
+                } else {
+                    Span::styled(rep, Style::default().fg(color))
+                }
+            }))
+        },
+    ));
 
     let paragraph = Paragraph::new(text).bg(Color::Black);
-
     paragraph.render(pg_area, buf);
+
     Some(available_width as u16)
 }
 
-fn render_minimap(ws: &mut Workspace, area: Rect, buf: &mut Buffer) {
+fn render_minimap(ws: &Workspace, area: Rect, buf: &mut Buffer) {
     let block = Block::bordered()
         .padding(Padding::horizontal(1))
         .border_type(BorderType::Rounded)
@@ -268,16 +279,17 @@ fn render_minimap(ws: &mut Workspace, area: Rect, buf: &mut Buffer) {
     }
 
     let spots_per_line = available_width;
-    let bytes_per_line = ws.bytes_per_line;
+    let bytes_per_line = ws.bytes_per_line();
     if bytes_per_line == 0 {
         return;
     }
 
-    let buffer_offset = ws.contents_offset();
     let cursor = ws.cursor;
+    let view_offset = ws.view_offset();
+    let visible_bytes = ws.visible_bytes();
 
     // each spot covers a proportional (possibly fractional) slice of the line
-    let text = Text::from_iter(ws.contents().chunks(bytes_per_line).enumerate().map(
+    let text = Text::from_iter(visible_bytes.chunks(bytes_per_line).enumerate().map(
         |(line_number, line)| {
             Line::from_iter((0..spots_per_line).map_while(|s| {
                 let start = s * bytes_per_line / spots_per_line;
@@ -299,8 +311,8 @@ fn render_minimap(ws: &mut Workspace, area: Rect, buf: &mut Buffer) {
                     .max_by_key(|c| colors[c])
                     .unwrap();
 
-                let byte_start = buffer_offset + line_number * bytes_per_line + start;
-                let byte_end = buffer_offset + line_number * bytes_per_line + end;
+                let byte_start = view_offset + line_number * bytes_per_line + start;
+                let byte_end = view_offset + line_number * bytes_per_line + end;
                 if cursor >= byte_start && cursor < byte_end {
                     mode_color = mode_color.lighten();
                 }
@@ -312,7 +324,7 @@ fn render_minimap(ws: &mut Workspace, area: Rect, buf: &mut Buffer) {
 
     let pg_area = block.inner(area);
     block.render(area, buf);
-    let paragraph = Paragraph::new(text).bg(Color::Black);
 
+    let paragraph = Paragraph::new(text).bg(Color::Black);
     paragraph.render(pg_area, buf);
 }

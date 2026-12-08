@@ -19,11 +19,35 @@ struct Buffer {
     data: [u8; BUFFER_SIZE],
 }
 
+/// View.
+#[derive(Debug)]
+pub struct View {
+    /// Number of bytes per line.
+    pub width: usize,
+    /// Number of lines visible in the view.
+    pub height: usize,
+    /// Offset of the view in the file.
+    pub offset: usize,
+}
+
+impl View {
+    /// Returns the number of visible bytes in the view.
+    pub fn num_visible_bytes(&self) -> usize {
+        self.width * self.height
+    }
+
+    fn start(&self) -> usize {
+        self.offset
+    }
+
+    fn end(&self) -> usize {
+        self.offset + self.num_visible_bytes()
+    }
+}
+
 /// Workspace.
 #[derive(Debug)]
 pub struct Workspace {
-    /// Number of bytes per line.
-    pub bytes_per_line: usize,
     /// Path of the edited file.
     pub filename: PathBuf,
     /// Metadata of the edited file at open.
@@ -34,6 +58,8 @@ pub struct Workspace {
     buffer: Option<Buffer>,
     /// Cursor position within the file.
     pub cursor: usize,
+    /// View of the file.
+    pub view: Option<View>,
 }
 
 impl Workspace {
@@ -68,21 +94,55 @@ impl Workspace {
                 offset: buffer_offset,
                 data,
             });
+
+            // TEMP: set the view offset to the start of the buffer until we have multi-buffer
+            if let Some(view) = &mut self.view {
+                view.offset = buffer_offset;
+            }
         }
+
+        if let Some(view) = &mut self.view {
+            while offset < view.start() {
+                view.offset -= view.width;
+            }
+            while offset >= view.end() {
+                view.offset += view.width;
+            }
+        }
+
         self.cursor = offset;
     }
 
-    pub fn contents_offset(&self) -> usize {
-        self.buffer.as_ref().unwrap().offset
-    }
-
-    pub fn contents(&mut self) -> &[u8] {
+    pub fn contents(&self) -> (usize, &[u8]) {
         let buffer = self.buffer.as_ref().unwrap();
-        if buffer.offset + BUFFER_SIZE > self.file_len() {
-            &buffer.data[..self.file_len() - buffer.offset]
+        let offset = buffer.offset;
+        let data = if offset + BUFFER_SIZE > self.file_len() {
+            &buffer.data[..self.file_len() - offset]
         } else {
             &buffer.data
-        }
+        };
+
+        (offset, data)
+    }
+
+    pub fn bytes_per_line(&self) -> usize {
+        self.view.as_ref().map_or(0, |v| v.width)
+    }
+
+    pub fn view_offset(&self) -> usize {
+        self.view.as_ref().map_or(0, |v| v.offset)
+    }
+
+    /// Returns the bytes of the buffer covered by the view.
+    pub fn visible_bytes(&self) -> &[u8] {
+        let Some(view) = &self.view else {
+            return &[];
+        };
+
+        let (buffer_offset, buffer) = self.contents();
+        let start = view.offset - buffer_offset;
+        let end = (start + view.num_visible_bytes()).min(buffer.len());
+        &buffer[start..end]
     }
 }
 
@@ -126,10 +186,10 @@ impl App {
             file,
             cursor: 0,
             buffer: None,
-            bytes_per_line: 0,
+            view: None,
         };
-        workspace.navigate_to(0).await;
 
+        workspace.navigate_to(0).await;
         self.workspaces.push(workspace);
         if focus || self.active_workspace.is_none() {
             self.active_workspace = Some(self.workspaces.len() - 1);
@@ -185,7 +245,7 @@ impl App {
                         if let Some(active) = self.active_workspace {
                             let workspace = &mut self.workspaces[active];
                             let mut target =
-                                workspace.cursor.saturating_add(workspace.bytes_per_line);
+                                workspace.cursor.saturating_add(workspace.bytes_per_line());
                             if target >= workspace.file_len() {
                                 target = workspace.file_len().saturating_sub(1);
                             }
@@ -195,10 +255,13 @@ impl App {
                     AppEvent::PreviousRow => {
                         if let Some(active) = self.active_workspace {
                             let workspace = &mut self.workspaces[active];
-                            let target = workspace.cursor.saturating_sub(workspace.bytes_per_line);
+                            let target =
+                                workspace.cursor.saturating_sub(workspace.bytes_per_line());
                             workspace.navigate_to(target).await;
                         }
                     }
+                    AppEvent::NextPage => todo!(),
+                    AppEvent::PreviousPage => todo!(),
                 },
             }
         }
@@ -218,6 +281,8 @@ impl App {
             KeyCode::Left => self.events.send(AppEvent::PreviousByte),
             KeyCode::Down => self.events.send(AppEvent::NextRow),
             KeyCode::Up => self.events.send(AppEvent::PreviousRow),
+            KeyCode::PageDown => self.events.send(AppEvent::NextPage),
+            KeyCode::PageUp => self.events.send(AppEvent::PreviousPage),
             _ => {}
         }
         Ok(())
