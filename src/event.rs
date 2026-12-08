@@ -29,6 +29,10 @@ pub enum AppEvent {
     NextRow,
     /// Move the cursor to the previous row.
     PreviousRow,
+    /// Move the cursor to the next page.
+    NextPage,
+    /// Move the cursor to the previous page.
+    PreviousPage,
     /// Quit the application.
     Quit,
 }
