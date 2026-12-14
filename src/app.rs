@@ -101,12 +101,16 @@ impl Workspace {
             }
         }
 
+        let file_len = self.file_len();
         if let Some(view) = &mut self.view {
             while offset < view.start() {
-                view.offset -= view.width;
+                view.offset = view.offset.saturating_sub(view.width);
             }
             while offset >= view.end() {
                 view.offset += view.width;
+                if view.offset >= file_len {
+                    view.offset = file_len.saturating_sub(1);
+                }
             }
         }
 
@@ -260,6 +264,66 @@ impl App {
                             workspace.navigate_to(target).await;
                         }
                     }
+                    AppEvent::ShiftForward => {
+                        if let Some(active) = self.active_workspace {
+                            let workspace = &mut self.workspaces[active];
+                            let file_len = workspace.file_len();
+                            if let Some(view) = &mut workspace.view {
+                                let initial_offset = view.offset;
+                                view.offset += 1;
+                                if view.offset >= file_len {
+                                    view.offset = file_len.saturating_sub(1);
+                                }
+
+                                let diff = view.offset - initial_offset;
+                                workspace
+                                    .navigate_to(workspace.cursor.saturating_add(diff))
+                                    .await;
+                            }
+                        }
+                    }
+                    AppEvent::ShiftBackward => {
+                        if let Some(active) = self.active_workspace {
+                            let workspace = &mut self.workspaces[active];
+                            if let Some(view) = &mut workspace.view {
+                                let initial_offset = view.offset;
+                                view.offset = view.offset.saturating_sub(1);
+
+                                let diff = initial_offset - view.offset;
+                                workspace
+                                    .navigate_to(workspace.cursor.saturating_sub(diff))
+                                    .await;
+                            }
+                        }
+                    }
+                    AppEvent::ShiftDown => {
+                        if let Some(active) = self.active_workspace {
+                            let workspace = &mut self.workspaces[active];
+                            if let Some(view) = &mut workspace.view {
+                                let initial_offset = view.offset;
+                                view.offset = view.offset.saturating_add(view.width);
+
+                                let diff = view.offset - initial_offset;
+                                workspace
+                                    .navigate_to(workspace.cursor.saturating_add(diff))
+                                    .await;
+                            }
+                        }
+                    }
+                    AppEvent::ShiftUp => {
+                        if let Some(active) = self.active_workspace {
+                            let workspace = &mut self.workspaces[active];
+                            if let Some(view) = &mut workspace.view {
+                                let initial_offset = view.offset;
+                                view.offset = view.offset.saturating_sub(view.width);
+
+                                let diff = initial_offset - view.offset;
+                                workspace
+                                    .navigate_to(workspace.cursor.saturating_sub(diff))
+                                    .await;
+                            }
+                        }
+                    }
                     AppEvent::NextPage => todo!(),
                     AppEvent::PreviousPage => todo!(),
                 },
@@ -277,6 +341,18 @@ impl App {
             }
             KeyCode::Tab => self.events.send(AppEvent::NextWorkspace),
             KeyCode::BackTab => self.events.send(AppEvent::PreviousWorkspace),
+            KeyCode::Right if key_event.modifiers == KeyModifiers::SHIFT => {
+                self.events.send(AppEvent::ShiftForward)
+            }
+            KeyCode::Left if key_event.modifiers == KeyModifiers::SHIFT => {
+                self.events.send(AppEvent::ShiftBackward)
+            }
+            KeyCode::Down if key_event.modifiers == KeyModifiers::SHIFT => {
+                self.events.send(AppEvent::ShiftDown)
+            }
+            KeyCode::Up if key_event.modifiers == KeyModifiers::SHIFT => {
+                self.events.send(AppEvent::ShiftUp)
+            }
             KeyCode::Right => self.events.send(AppEvent::NextByte),
             KeyCode::Left => self.events.send(AppEvent::PreviousByte),
             KeyCode::Down => self.events.send(AppEvent::NextRow),
