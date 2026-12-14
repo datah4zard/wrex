@@ -29,6 +29,14 @@ pub enum AppEvent {
     NextRow,
     /// Move the cursor to the previous row.
     PreviousRow,
+    /// Shift the view forward by one byte.
+    ShiftForward,
+    /// Shift the view backward by one byte.
+    ShiftBackward,
+    /// Shift the view down by one row.
+    ShiftDown,
+    /// Shift the view up by one row.
+    ShiftUp,
     /// Move the cursor to the next page.
     NextPage,
     /// Move the cursor to the previous page.
