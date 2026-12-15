@@ -11,7 +11,7 @@ async fn main() -> color_eyre::Result<()> {
 
     let mut app = App::new();
     for filename in std::env::args().skip(1) {
-        app.open_file(filename.into(), false).await?;
+        app.open_file(filename.into(), false)?;
     }
 
     let result = app.run(terminal).await;
