@@ -1,22 +1,23 @@
-use std::{fs::Metadata, io::SeekFrom, path::PathBuf};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fs::{File, Metadata},
+    io::{Read as _, Seek as _, SeekFrom},
+    path::PathBuf,
+};
 
 use crate::event::{AppEvent, Event, EventHandler};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::DefaultTerminal;
-use tokio::{
-    fs::File,
-    io::{AsyncReadExt as _, AsyncSeekExt as _},
-};
 
-const BUFFER_SIZE: usize = 4096;
+const PAGE_SIZE: usize = 4096;
 
-/// Buffer.
+/// Page.
 #[derive(Debug)]
-struct Buffer {
-    /// Content buffer offset within the file.
+struct Page {
+    /// Page offset within the file.
     offset: usize,
     /// Content buffer.
-    data: [u8; BUFFER_SIZE],
+    data: [u8; PAGE_SIZE],
 }
 
 /// View.
@@ -54,8 +55,8 @@ pub struct Workspace {
     pub metadata: Metadata,
     /// Opened file.
     pub file: File,
-    /// Content buffer.
-    buffer: Option<Buffer>,
+    /// Loaded pages.
+    pages: BTreeMap<usize, Page>,
     /// Cursor position within the file.
     pub cursor: usize,
     /// View of the file.
@@ -67,41 +68,39 @@ impl Workspace {
         self.metadata.len() as usize
     }
 
-    async fn navigate_to(&mut self, offset: usize) {
-        let buffer_offset = offset.saturating_sub(offset % BUFFER_SIZE);
-        if self
-            .buffer
-            .as_ref()
-            .is_none_or(|buf| buf.offset != buffer_offset)
-        {
+    fn navigate_to(&mut self, offset: usize) {
+        let page_idx = offset / PAGE_SIZE;
+        let page_offset = page_idx * PAGE_SIZE;
+        let file_len = self.file_len();
+
+        if !self.pages.contains_key(&page_idx) {
             self.file
-                .seek(SeekFrom::Start(buffer_offset as u64))
-                .await
+                .seek(SeekFrom::Start((page_idx * PAGE_SIZE) as u64))
                 .unwrap();
 
-            let len = self.file_len();
-            let mut data = [0; BUFFER_SIZE];
-            if buffer_offset + BUFFER_SIZE > len {
+            let mut data = [0; PAGE_SIZE];
+            if page_offset + PAGE_SIZE > file_len {
                 self.file
-                    .read_exact(&mut data[..len - buffer_offset])
-                    .await
+                    .read_exact(&mut data[..file_len - page_offset])
                     .unwrap();
             } else {
-                self.file.read_exact(&mut data).await.unwrap();
+                self.file.read_exact(&mut data).unwrap();
             }
 
-            self.buffer = Some(Buffer {
-                offset: buffer_offset,
-                data,
-            });
+            self.pages.insert(
+                page_idx,
+                Page {
+                    offset: page_offset,
+                    data,
+                },
+            );
 
             // TEMP: set the view offset to the start of the buffer until we have multi-buffer
-            if let Some(view) = &mut self.view {
-                view.offset = buffer_offset;
-            }
+            // if let Some(view) = &mut self.view {
+            //     view.offset = page_offset;
+            // }
         }
 
-        let file_len = self.file_len();
         if let Some(view) = &mut self.view {
             while offset < view.start() {
                 view.offset = view.offset.saturating_sub(view.width);
@@ -117,16 +116,41 @@ impl Workspace {
         self.cursor = offset;
     }
 
-    pub fn contents(&self) -> (usize, &[u8]) {
-        let buffer = self.buffer.as_ref().unwrap();
-        let offset = buffer.offset;
-        let data = if offset + BUFFER_SIZE > self.file_len() {
-            &buffer.data[..self.file_len() - offset]
-        } else {
-            &buffer.data
-        };
+    fn contents(&self) -> (usize, VecDeque<u8>) {
+        let first_visible_byte = self.view_offset();
+        let mut last_visible_byte = self.view_offset() + self.view_size() - 1;
+        if last_visible_byte >= self.file_len() {
+            last_visible_byte = self.file_len().saturating_sub(1);
+        }
 
-        (offset, data)
+        let first_page_idx = first_visible_byte / PAGE_SIZE;
+        let last_page_idx = last_visible_byte / PAGE_SIZE;
+
+        let mut bytes = VecDeque::with_capacity((last_page_idx - first_page_idx + 1) * PAGE_SIZE);
+        for page_idx in first_page_idx..=last_page_idx {
+            let page = self.pages.get(&page_idx).expect("Page not found");
+            bytes.extend(page.data.iter());
+            if page_idx == last_page_idx {
+                let last_page_bytes = last_visible_byte % PAGE_SIZE + 1;
+                bytes.truncate(bytes.len() - (PAGE_SIZE - last_page_bytes));
+            }
+        }
+
+        (first_page_idx * PAGE_SIZE, bytes)
+    }
+
+    pub fn visible_bytes(&self) -> Vec<u8> {
+        let (page_offset, mut contents) = self.contents();
+        let skip = (self.view_offset() - page_offset).min(contents.len());
+        contents.drain(..skip);
+
+        if page_offset + contents.len() > self.file_len() {
+            contents.truncate(self.file_len() - page_offset);
+        } else {
+            contents.truncate(self.view_size());
+        }
+
+        Vec::from(contents)
     }
 
     pub fn bytes_per_line(&self) -> usize {
@@ -137,16 +161,8 @@ impl Workspace {
         self.view.as_ref().map_or(0, |v| v.offset)
     }
 
-    /// Returns the bytes of the buffer covered by the view.
-    pub fn visible_bytes(&self) -> &[u8] {
-        let Some(view) = &self.view else {
-            return &[];
-        };
-
-        let (buffer_offset, buffer) = self.contents();
-        let start = view.offset - buffer_offset;
-        let end = (start + view.num_visible_bytes()).min(buffer.len());
-        &buffer[start..end]
+    pub fn view_size(&self) -> usize {
+        self.view.as_ref().map_or(0, |v| v.width * v.height)
     }
 }
 
@@ -181,19 +197,19 @@ impl App {
     }
 
     /// Opens a file, adding it as a new workspace.
-    pub async fn open_file(&mut self, filename: PathBuf, focus: bool) -> color_eyre::Result<()> {
-        let file = File::open(&filename).await?;
-        let metadata = tokio::fs::metadata(&filename).await?;
+    pub fn open_file(&mut self, filename: PathBuf, focus: bool) -> color_eyre::Result<()> {
+        let file = File::open(&filename)?;
+        let metadata = std::fs::metadata(&filename)?;
         let mut workspace = Workspace {
             filename,
             metadata,
             file,
             cursor: 0,
-            buffer: None,
+            pages: BTreeMap::new(),
             view: None,
         };
 
-        workspace.navigate_to(0).await;
+        workspace.navigate_to(0);
         self.workspaces.push(workspace);
         if focus || self.active_workspace.is_none() {
             self.active_workspace = Some(self.workspaces.len() - 1);
@@ -235,14 +251,14 @@ impl App {
                             if target >= workspace.file_len() {
                                 target = workspace.file_len().saturating_sub(1);
                             }
-                            workspace.navigate_to(target).await;
+                            workspace.navigate_to(target);
                         }
                     }
                     AppEvent::PreviousByte => {
                         if let Some(active) = self.active_workspace {
                             let workspace = &mut self.workspaces[active];
                             let target = workspace.cursor.saturating_sub(1);
-                            workspace.navigate_to(target).await;
+                            workspace.navigate_to(target);
                         }
                     }
                     AppEvent::NextRow => {
@@ -253,7 +269,7 @@ impl App {
                             if target >= workspace.file_len() {
                                 target = workspace.file_len().saturating_sub(1);
                             }
-                            workspace.navigate_to(target).await;
+                            workspace.navigate_to(target);
                         }
                     }
                     AppEvent::PreviousRow => {
@@ -261,7 +277,7 @@ impl App {
                             let workspace = &mut self.workspaces[active];
                             let target =
                                 workspace.cursor.saturating_sub(workspace.bytes_per_line());
-                            workspace.navigate_to(target).await;
+                            workspace.navigate_to(target);
                         }
                     }
                     AppEvent::ShiftForward => {
@@ -276,9 +292,7 @@ impl App {
                                 }
 
                                 let diff = view.offset - initial_offset;
-                                workspace
-                                    .navigate_to(workspace.cursor.saturating_add(diff))
-                                    .await;
+                                workspace.navigate_to(workspace.cursor.saturating_add(diff));
                             }
                         }
                     }
@@ -290,9 +304,7 @@ impl App {
                                 view.offset = view.offset.saturating_sub(1);
 
                                 let diff = initial_offset - view.offset;
-                                workspace
-                                    .navigate_to(workspace.cursor.saturating_sub(diff))
-                                    .await;
+                                workspace.navigate_to(workspace.cursor.saturating_sub(diff));
                             }
                         }
                     }
@@ -304,9 +316,7 @@ impl App {
                                 view.offset = view.offset.saturating_add(view.width);
 
                                 let diff = view.offset - initial_offset;
-                                workspace
-                                    .navigate_to(workspace.cursor.saturating_add(diff))
-                                    .await;
+                                workspace.navigate_to(workspace.cursor.saturating_add(diff));
                             }
                         }
                     }
@@ -318,9 +328,7 @@ impl App {
                                 view.offset = view.offset.saturating_sub(view.width);
 
                                 let diff = initial_offset - view.offset;
-                                workspace
-                                    .navigate_to(workspace.cursor.saturating_sub(diff))
-                                    .await;
+                                workspace.navigate_to(workspace.cursor.saturating_sub(diff));
                             }
                         }
                     }
