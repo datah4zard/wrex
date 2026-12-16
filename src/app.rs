@@ -68,49 +68,62 @@ impl Workspace {
         self.metadata.len() as usize
     }
 
-    fn navigate_to(&mut self, offset: usize) {
-        let page_idx = offset / PAGE_SIZE;
-        let page_offset = page_idx * PAGE_SIZE;
-        let file_len = self.file_len();
+    pub fn num_loaded_pages(&self) -> usize {
+        self.pages.len()
+    }
 
-        if !self.pages.contains_key(&page_idx) {
-            self.file
-                .seek(SeekFrom::Start((page_idx * PAGE_SIZE) as u64))
-                .unwrap();
-
-            let mut data = [0; PAGE_SIZE];
-            if page_offset + PAGE_SIZE > file_len {
-                self.file
-                    .read_exact(&mut data[..file_len - page_offset])
-                    .unwrap();
-            } else {
-                self.file.read_exact(&mut data).unwrap();
-            }
-
-            self.pages.insert(
-                page_idx,
-                Page {
-                    offset: page_offset,
-                    data,
-                },
-            );
-
-            // TEMP: set the view offset to the start of the buffer until we have multi-buffer
-            // if let Some(view) = &mut self.view {
-            //     view.offset = page_offset;
-            // }
+    fn load_page(&mut self, page_idx: usize) {
+        if self.pages.contains_key(&page_idx) {
+            return;
         }
 
+        let page_offset = page_idx * PAGE_SIZE;
+        self.file.seek(SeekFrom::Start(page_offset as u64)).unwrap();
+
+        let file_len = self.file_len();
+        let mut data = [0; PAGE_SIZE];
+        if page_offset + PAGE_SIZE > file_len {
+            self.file
+                .read_exact(&mut data[..file_len - page_offset])
+                .unwrap();
+        } else {
+            self.file.read_exact(&mut data).unwrap();
+        }
+
+        self.pages.insert(
+            page_idx,
+            Page {
+                offset: page_offset,
+                data,
+            },
+        );
+    }
+
+    fn navigate_to(&mut self, offset: usize) {
+        let page_idx = offset / PAGE_SIZE;
+        self.load_page(page_idx);
+
+        let file_len = self.file_len();
         if let Some(view) = &mut self.view {
             while offset < view.start() {
                 view.offset = view.offset.saturating_sub(view.width);
             }
+
             while offset >= view.end() {
                 view.offset += view.width;
                 if view.offset >= file_len {
                     view.offset = file_len.saturating_sub(1);
                 }
             }
+
+            // Evict any pages that are not visible in the current view
+            let view_start = self.view_offset();
+            let view_end = self.view_offset() + self.view_size();
+            self.pages.retain(|&pg_idx, _pg| {
+                let pg_start = pg_idx * PAGE_SIZE;
+                let pg_end = (pg_idx + 1) * PAGE_SIZE;
+                view_start < pg_end && pg_start < view_end
+            });
         }
 
         self.cursor = offset;
