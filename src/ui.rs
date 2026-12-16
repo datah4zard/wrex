@@ -152,7 +152,8 @@ fn render_hex(ws: &mut Workspace, mut area: Rect, buf: &mut Buffer) -> Option<u1
             ))
             .left_aligned(),
         )
-        .title_bottom(Line::from(format!(" 0x{:X} ", ws.cursor)).right_aligned());
+        .title_bottom(Line::from(format!(" 0x{:X} ", ws.cursor)).right_aligned())
+        .title_bottom(Line::from(format!(" {} loaded page(s) ", ws.num_loaded_pages())).centered());
 
     let available = block.inner(area);
     let mut available_width = available.width as usize;
