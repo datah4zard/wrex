@@ -24,7 +24,7 @@ fn byte_to_color(byte: u8) -> Color {
             } else if c.is_ascii_whitespace() {
                 Color::Cyan
             } else {
-                Color::Yellow
+                Color::Green
             }
         }
     }
@@ -196,12 +196,16 @@ fn render_hex(ws: &mut Workspace, mut area: Rect, buf: &mut Buffer) -> Option<u1
     let visible_bytes = ws.visible_bytes();
     let text = Text::from_iter(visible_bytes.chunks(bytes_per_line).enumerate().map(
         |(i, line)| {
-            let addr = format!(
-                "{:0width$X}: ",
-                view_offset + i * bytes_per_line,
-                width = num_hex_chars
+            let addr = view_offset + i * bytes_per_line;
+            let addr_str = format!("{:0X}: ", addr,);
+
+            let num_leading_zeros = num_hex_chars - addr_str.len() + 2; // account for ": "
+            let leading_zeros_span = Span::styled(
+                "0".repeat(num_leading_zeros),
+                Style::default().fg(Color::DarkGray),
             );
-            let addr_span = Span::styled(addr, Style::default().fg(Color::Yellow));
+
+            let addr_span = Span::styled(addr_str, Style::default().fg(Color::Yellow));
             let byte_spans = line.iter().enumerate().flat_map(|(j, &b)| {
                 let rep = byte_to_hex(b);
                 let color = byte_to_color(b);
@@ -217,7 +221,11 @@ fn render_hex(ws: &mut Workspace, mut area: Rect, buf: &mut Buffer) -> Option<u1
                     .chain(iter::once(span))
             });
 
-            Line::from_iter(iter::once(addr_span).chain(byte_spans))
+            Line::from_iter(
+                iter::once(leading_zeros_span)
+                    .chain(iter::once(addr_span))
+                    .chain(byte_spans),
+            )
         },
     ));
 
