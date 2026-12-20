@@ -194,6 +194,7 @@ fn render_hex(ws: &mut Workspace, mut area: Rect, buf: &mut Buffer) -> Option<u1
 
     let cursor = ws.cursor;
     let visible_bytes = ws.visible_bytes();
+    let visible_edits = ws.visible_edits();
     let text = Text::from_iter(visible_bytes.chunks(bytes_per_line).enumerate().map(
         |(i, line)| {
             let addr = view_offset + i * bytes_per_line;
@@ -207,10 +208,20 @@ fn render_hex(ws: &mut Workspace, mut area: Rect, buf: &mut Buffer) -> Option<u1
 
             let addr_span = Span::styled(addr_str, Style::default().fg(Color::Yellow));
             let byte_spans = line.iter().enumerate().flat_map(|(j, &b)| {
-                let rep = byte_to_hex(b);
-                let color = byte_to_color(b);
-                let span = if cursor == view_offset + i * bytes_per_line + j {
+                let byte_offset = view_offset + i * bytes_per_line + j;
+                let edited_byte = visible_edits.get(&byte_offset).copied();
+
+                let rep = byte_to_hex(edited_byte.unwrap_or(b));
+                let color = if edited_byte.is_some() {
+                    Color::LightMagenta
+                } else {
+                    byte_to_color(b)
+                };
+
+                let span = if cursor == byte_offset {
                     Span::styled(rep, Style::default().bg(color).fg(Color::Black).bold())
+                } else if edited_byte.is_some() {
+                    Span::styled(rep, Style::default().fg(color).bold())
                 } else {
                     Span::styled(rep, Style::default().fg(color))
                 };
@@ -255,13 +266,24 @@ fn render_ascii(ws: &Workspace, mut area: Rect, buf: &mut Buffer) -> Option<u16>
     let cursor = ws.cursor;
     let view_offset = ws.view_offset();
     let visible_bytes = ws.visible_bytes();
+    let visible_edits = ws.visible_edits();
     let text = Text::from_iter(visible_bytes.chunks(bytes_per_line).enumerate().map(
         |(i, line)| {
             Line::from_iter(line.iter().enumerate().map(|(j, &b)| {
-                let rep = byte_to_char(b);
-                let color = byte_to_color(b);
-                if cursor == view_offset + i * bytes_per_line + j {
+                let byte_offset = view_offset + i * bytes_per_line + j;
+                let edited_byte = visible_edits.get(&byte_offset).copied();
+
+                let rep = byte_to_char(edited_byte.unwrap_or(b));
+                let color = if edited_byte.is_some() {
+                    Color::LightMagenta
+                } else {
+                    byte_to_color(b)
+                };
+
+                if cursor == byte_offset {
                     Span::styled(rep, Style::default().bg(color).fg(Color::Black).bold())
+                } else if edited_byte.is_some() {
+                    Span::styled(rep, Style::default().fg(color).bold())
                 } else {
                     Span::styled(rep, Style::default().fg(color))
                 }
@@ -296,6 +318,7 @@ fn render_minimap(ws: &Workspace, area: Rect, buf: &mut Buffer) {
     let cursor = ws.cursor;
     let view_offset = ws.view_offset();
     let visible_bytes = ws.visible_bytes();
+    let visible_edits = ws.visible_edits();
 
     // each spot covers a proportional (possibly fractional) slice of the line
     let text = Text::from_iter(visible_bytes.chunks(bytes_per_line).enumerate().map(
@@ -308,25 +331,31 @@ fn render_minimap(ws: &Workspace, area: Rect, buf: &mut Buffer) {
                     return None;
                 }
 
-                let colors = chunk.iter().fold(HashMap::new(), |mut acc, &b| {
-                    let c = byte_to_color(b);
-                    *acc.entry(c).or_insert(0) += 1;
-                    acc
-                });
-
-                let mut mode_color = chunk
-                    .iter()
-                    .map(|&b| byte_to_color(b))
-                    .max_by_key(|c| colors[c])
-                    .unwrap();
-
                 let byte_start = view_offset + line_number * bytes_per_line + start;
                 let byte_end = view_offset + line_number * bytes_per_line + end;
+                let chunk_dirty = (byte_start..byte_end).any(|b| visible_edits.contains_key(&b));
+
+                let mut chunk_color = if chunk_dirty {
+                    Color::LightMagenta
+                } else {
+                    let colors = chunk.iter().fold(HashMap::new(), |mut acc, &b| {
+                        let c = byte_to_color(b);
+                        *acc.entry(c).or_insert(0) += 1;
+                        acc
+                    });
+
+                    chunk
+                        .iter()
+                        .map(|&b| byte_to_color(b))
+                        .max_by_key(|c| colors[c])
+                        .unwrap()
+                };
+
                 if cursor >= byte_start && cursor < byte_end {
-                    mode_color = mode_color.lighten();
+                    chunk_color = chunk_color.lighten();
                 }
 
-                Some(Span::styled(" ", Style::default().bg(mode_color)))
+                Some(Span::styled(" ", Style::default().bg(chunk_color)))
             }))
         },
     ));

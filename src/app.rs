@@ -1,12 +1,14 @@
 use std::{
     collections::{BTreeMap, VecDeque},
-    fs::{File, Metadata},
+    fs::{File, Metadata, OpenOptions},
     io::{Read as _, Seek as _, SeekFrom},
     path::PathBuf,
+    time::{Duration, Instant},
 };
 
 use crate::event::{AppEvent, Event, EventHandler};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use positioned_io::WriteAt;
 use ratatui::DefaultTerminal;
 
 const PAGE_SIZE: usize = 4096;
@@ -14,10 +16,32 @@ const PAGE_SIZE: usize = 4096;
 /// Page.
 #[derive(Debug)]
 struct Page {
-    /// Page offset within the file.
-    offset: usize,
     /// Content buffer.
     data: [u8; PAGE_SIZE],
+    /// Edits applied to the page (offset within the page -> slice of edited bytes).
+    edits: BTreeMap<usize, u8>,
+}
+
+impl Page {
+    fn dirty(&self) -> bool {
+        !self.edits.is_empty()
+    }
+
+    fn save_edits(&mut self) {
+        // TODO write to file
+        for (&offset, &byte) in &self.edits {
+            self.data[offset] = byte;
+        }
+        self.edits.clear();
+    }
+
+    fn contents_with_edits(&self) -> [u8; PAGE_SIZE] {
+        let mut result = self.data;
+        for (&offset, &byte) in &self.edits {
+            result[offset] = byte;
+        }
+        result
+    }
 }
 
 /// View.
@@ -46,6 +70,12 @@ impl View {
     }
 }
 
+/// Action.
+#[derive(Debug, Clone)]
+pub enum Action {
+    WriteByte(usize, u8),
+}
+
 /// Workspace.
 #[derive(Debug)]
 pub struct Workspace {
@@ -61,6 +91,10 @@ pub struct Workspace {
     pub cursor: usize,
     /// View of the file.
     pub view: Option<View>,
+    /// Action history.
+    pub actions: Vec<Action>,
+    /// Time of last edit.
+    last_edit: Option<Instant>,
 }
 
 impl Workspace {
@@ -93,8 +127,8 @@ impl Workspace {
         self.pages.insert(
             page_idx,
             Page {
-                offset: page_offset,
                 data,
+                edits: BTreeMap::new(),
             },
         );
     }
@@ -119,17 +153,20 @@ impl Workspace {
             // Evict any pages that are not visible in the current view
             let view_start = self.view_offset();
             let view_end = self.view_offset() + self.view_size();
-            self.pages.retain(|&pg_idx, _pg| {
-                let pg_start = pg_idx * PAGE_SIZE;
-                let pg_end = (pg_idx + 1) * PAGE_SIZE;
-                view_start < pg_end && pg_start < view_end
+            self.pages.retain(|&pg_idx, pg| {
+                pg.dirty() || {
+                    let pg_start = pg_idx * PAGE_SIZE;
+                    let pg_end = (pg_idx + 1) * PAGE_SIZE;
+                    view_start < pg_end && pg_start < view_end
+                }
             });
         }
 
         self.cursor = offset;
+        self.last_edit = None;
     }
 
-    fn contents(&self) -> (usize, VecDeque<u8>) {
+    fn contents(&self) -> (usize, usize, VecDeque<u8>) {
         let first_visible_byte = self.view_offset();
         let mut last_visible_byte = self.view_offset() + self.view_size() - 1;
         if last_visible_byte >= self.file_len() {
@@ -149,11 +186,12 @@ impl Workspace {
             }
         }
 
-        (first_page_idx * PAGE_SIZE, bytes)
+        (first_page_idx, last_page_idx, bytes)
     }
 
     pub fn visible_bytes(&self) -> Vec<u8> {
-        let (page_offset, mut contents) = self.contents();
+        let (first_page_idx, _, mut contents) = self.contents();
+        let page_offset = first_page_idx * PAGE_SIZE;
         let skip = (self.view_offset() - page_offset).min(contents.len());
         contents.drain(..skip);
 
@@ -164,6 +202,20 @@ impl Workspace {
         }
 
         Vec::from(contents)
+    }
+
+    pub fn visible_edits(&self) -> BTreeMap<usize, u8> {
+        let (first_page_idx, last_page_idx, _) = self.contents();
+        let mut edits = BTreeMap::new();
+        for page_idx in first_page_idx..=last_page_idx {
+            if let Some(page) = self.pages.get(&page_idx) {
+                for (&offset, byte) in &page.edits {
+                    edits.insert(page_idx * PAGE_SIZE + offset, *byte);
+                }
+            }
+        }
+
+        edits
     }
 
     pub fn bytes_per_line(&self) -> usize {
@@ -211,7 +263,7 @@ impl App {
 
     /// Opens a file, adding it as a new workspace.
     pub fn open_file(&mut self, filename: PathBuf, focus: bool) -> color_eyre::Result<()> {
-        let file = File::open(&filename)?;
+        let file = OpenOptions::new().read(true).write(true).open(&filename)?;
         let metadata = std::fs::metadata(&filename)?;
         let mut workspace = Workspace {
             filename,
@@ -220,6 +272,8 @@ impl App {
             cursor: 0,
             pages: BTreeMap::new(),
             view: None,
+            actions: Vec::new(),
+            last_edit: None,
         };
 
         workspace.navigate_to(0);
@@ -229,6 +283,17 @@ impl App {
         }
 
         Ok(())
+    }
+
+    fn next_byte(&mut self) {
+        if let Some(active) = self.active_workspace {
+            let workspace = &mut self.workspaces[active];
+            let mut target = workspace.cursor.saturating_add(1);
+            if target >= workspace.file_len() {
+                target = workspace.file_len().saturating_sub(1);
+            }
+            workspace.navigate_to(target);
+        }
     }
 
     /// Run the application's main loop.
@@ -257,16 +322,7 @@ impl App {
                                 Some((active + self.workspaces.len() - 1) % self.workspaces.len());
                         }
                     }
-                    AppEvent::NextByte => {
-                        if let Some(active) = self.active_workspace {
-                            let workspace = &mut self.workspaces[active];
-                            let mut target = workspace.cursor.saturating_add(1);
-                            if target >= workspace.file_len() {
-                                target = workspace.file_len().saturating_sub(1);
-                            }
-                            workspace.navigate_to(target);
-                        }
-                    }
+                    AppEvent::NextByte => self.next_byte(),
                     AppEvent::PreviousByte => {
                         if let Some(active) = self.active_workspace {
                             let workspace = &mut self.workspaces[active];
@@ -347,6 +403,75 @@ impl App {
                     }
                     AppEvent::NextPage => todo!(),
                     AppEvent::PreviousPage => todo!(),
+                    AppEvent::Write(n) => {
+                        if let Some(active) = self.active_workspace {
+                            let workspace = &mut self.workspaces[active];
+                            let cursor = workspace.cursor;
+                            let cursor_page_idx = cursor / PAGE_SIZE;
+                            let Some(pg) = workspace.pages.get_mut(&cursor_page_idx) else {
+                                panic!("Page not found")
+                            };
+
+                            let offset_within_page = cursor % PAGE_SIZE;
+                            let current_byte = pg.contents_with_edits()[offset_within_page];
+
+                            let time_now = Instant::now();
+                            let low_byte_edit = match workspace.last_edit {
+                                None => false,
+                                Some(last_edit_time) => {
+                                    time_now.duration_since(last_edit_time) < Duration::from_secs(2)
+                                }
+                            };
+
+                            let new_byte = if low_byte_edit {
+                                (current_byte & 0xF0) | (n & 0x0F)
+                            } else {
+                                (current_byte & 0x0F) | (n << 4)
+                            };
+
+                            pg.edits.insert(offset_within_page, new_byte);
+                            let action = Action::WriteByte(cursor, new_byte);
+                            workspace.actions.push(action);
+                            workspace.last_edit = Some(time_now);
+                            if low_byte_edit {
+                                self.next_byte();
+                            }
+                        }
+                    }
+                    AppEvent::Undo => {
+                        if let Some(active) = self.active_workspace {
+                            let workspace = &mut self.workspaces[active];
+                            if let Some(action) = workspace.actions.pop() {
+                                match action {
+                                    Action::WriteByte(cursor, _) => {
+                                        let cursor_page_idx = cursor / PAGE_SIZE;
+                                        if let Some(pg) = workspace.pages.get_mut(&cursor_page_idx)
+                                        {
+                                            let offset_within_page = cursor % PAGE_SIZE;
+                                            pg.edits.remove(&offset_within_page);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    AppEvent::SaveEdits => {
+                        if let Some(active) = self.active_workspace {
+                            let workspace = &mut self.workspaces[active];
+                            let file = &mut workspace.file;
+                            for (pg_idx, pg) in workspace.pages.iter_mut() {
+                                let write_offset = *pg_idx * PAGE_SIZE;
+                                if let Err(e) =
+                                    file.write_at(write_offset as u64, &pg.contents_with_edits())
+                                {
+                                    todo!("error handling {}", e);
+                                } else {
+                                    pg.save_edits();
+                                }
+                            }
+                            workspace.actions.clear();
+                        }
+                    }
                 },
             }
         }
@@ -373,6 +498,12 @@ impl App {
             }
             KeyCode::Up if key_event.modifiers == KeyModifiers::SHIFT => {
                 self.events.send(AppEvent::ShiftUp)
+            }
+            KeyCode::Char('u' | 'U') => self.events.send(AppEvent::Undo),
+            KeyCode::Char('w' | 'W') => self.events.send(AppEvent::SaveEdits),
+            KeyCode::Char(x) if x.is_ascii_hexdigit() => {
+                let nibble = x.to_digit(16).unwrap() as u8;
+                self.events.send(AppEvent::Write(nibble));
             }
             KeyCode::Right => self.events.send(AppEvent::NextByte),
             KeyCode::Left => self.events.send(AppEvent::PreviousByte),
