@@ -41,6 +41,12 @@ pub enum AppEvent {
     NextPage,
     /// Move the cursor to the previous page.
     PreviousPage,
+    /// Modify the contents at the cursor position.
+    Write(u8),
+    /// Undo the last action in the current workspace.
+    Undo,
+    /// Save all pending edits to the underlying storage.
+    SaveEdits,
     /// Quit the application.
     Quit,
 }
