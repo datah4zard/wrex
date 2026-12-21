@@ -246,7 +246,7 @@ fn render_hex(ws: &mut Workspace, mut area: Rect, buf: &mut Buffer) -> Option<u1
     Some(available_width as u16)
 }
 
-fn render_ascii(ws: &Workspace, mut area: Rect, buf: &mut Buffer) -> Option<u16> {
+fn render_ascii(ws: &mut Workspace, mut area: Rect, buf: &mut Buffer) -> Option<u16> {
     let block = Block::bordered()
         .padding(Padding::horizontal(1))
         .border_type(BorderType::Rounded);
@@ -297,7 +297,7 @@ fn render_ascii(ws: &Workspace, mut area: Rect, buf: &mut Buffer) -> Option<u16>
     Some(available_width as u16)
 }
 
-fn render_minimap(ws: &Workspace, area: Rect, buf: &mut Buffer) {
+fn render_minimap(ws: &mut Workspace, area: Rect, buf: &mut Buffer) {
     let block = Block::bordered()
         .padding(Padding::horizontal(1))
         .border_type(BorderType::Rounded)

@@ -106,37 +106,29 @@ impl Workspace {
         self.pages.len()
     }
 
-    fn load_page(&mut self, page_idx: usize) {
-        if self.pages.contains_key(&page_idx) {
-            return;
-        }
-
-        let page_offset = page_idx * PAGE_SIZE;
-        self.file.seek(SeekFrom::Start(page_offset as u64)).unwrap();
-
+    fn load_page(&mut self, page_idx: usize) -> &Page {
         let file_len = self.file_len();
-        let mut data = [0; PAGE_SIZE];
-        if page_offset + PAGE_SIZE > file_len {
-            self.file
-                .read_exact(&mut data[..file_len - page_offset])
-                .unwrap();
-        } else {
-            self.file.read_exact(&mut data).unwrap();
-        }
+        let file = &mut self.file;
+        self.pages.entry(page_idx).or_insert_with(|| {
+            let page_offset = page_idx * PAGE_SIZE;
+            file.seek(SeekFrom::Start(page_offset as u64)).unwrap();
 
-        self.pages.insert(
-            page_idx,
+            let mut data = [0; PAGE_SIZE];
+            if page_offset + PAGE_SIZE > file_len {
+                file.read_exact(&mut data[..file_len - page_offset])
+                    .unwrap();
+            } else {
+                file.read_exact(&mut data).unwrap();
+            }
+
             Page {
                 data,
                 edits: BTreeMap::new(),
-            },
-        );
+            }
+        })
     }
 
     fn navigate_to(&mut self, offset: usize) {
-        let page_idx = offset / PAGE_SIZE;
-        self.load_page(page_idx);
-
         let file_len = self.file_len();
         if let Some(view) = &mut self.view {
             while offset < view.start() {
@@ -166,7 +158,7 @@ impl Workspace {
         self.last_edit = None;
     }
 
-    fn contents(&self) -> (usize, usize, VecDeque<u8>) {
+    fn contents(&mut self) -> (usize, usize, VecDeque<u8>) {
         let first_visible_byte = self.view_offset();
         let mut last_visible_byte = self.view_offset() + self.view_size() - 1;
         if last_visible_byte >= self.file_len() {
@@ -178,7 +170,11 @@ impl Workspace {
 
         let mut bytes = VecDeque::with_capacity((last_page_idx - first_page_idx + 1) * PAGE_SIZE);
         for page_idx in first_page_idx..=last_page_idx {
-            let page = self.pages.get(&page_idx).expect("Page not found");
+            let page = match self.pages.get(&page_idx) {
+                Some(pg) => pg,
+                None => self.load_page(page_idx),
+            };
+
             bytes.extend(page.data.iter());
             if page_idx == last_page_idx {
                 let last_page_bytes = last_visible_byte % PAGE_SIZE + 1;
@@ -189,7 +185,7 @@ impl Workspace {
         (first_page_idx, last_page_idx, bytes)
     }
 
-    pub fn visible_bytes(&self) -> Vec<u8> {
+    pub fn visible_bytes(&mut self) -> Vec<u8> {
         let (first_page_idx, _, mut contents) = self.contents();
         let page_offset = first_page_idx * PAGE_SIZE;
         let skip = (self.view_offset() - page_offset).min(contents.len());
@@ -204,7 +200,7 @@ impl Workspace {
         Vec::from(contents)
     }
 
-    pub fn visible_edits(&self) -> BTreeMap<usize, u8> {
+    pub fn visible_edits(&mut self) -> BTreeMap<usize, u8> {
         let (first_page_idx, last_page_idx, _) = self.contents();
         let mut edits = BTreeMap::new();
         for page_idx in first_page_idx..=last_page_idx {
