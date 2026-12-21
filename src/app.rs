@@ -73,7 +73,7 @@ impl View {
 /// Action.
 #[derive(Debug, Clone)]
 pub enum Action {
-    WriteByte(usize, u8),
+    ChangeByte(usize, u8, u8),
 }
 
 /// Workspace.
@@ -456,7 +456,7 @@ impl App {
                             };
 
                             pg.edits.insert(offset_within_page, new_byte);
-                            let action = Action::WriteByte(cursor, new_byte);
+                            let action = Action::ChangeByte(cursor, current_byte, new_byte);
                             workspace.actions.push(action);
                             workspace.last_edit = Some(time_now);
                             if low_byte_edit {
@@ -469,12 +469,17 @@ impl App {
                             let workspace = &mut self.workspaces[active];
                             if let Some(action) = workspace.actions.pop() {
                                 match action {
-                                    Action::WriteByte(cursor, _) => {
+                                    Action::ChangeByte(cursor, old_byte, _) => {
                                         let cursor_page_idx = cursor / PAGE_SIZE;
                                         if let Some(pg) = workspace.pages.get_mut(&cursor_page_idx)
                                         {
                                             let offset_within_page = cursor % PAGE_SIZE;
-                                            pg.edits.remove(&offset_within_page);
+                                            if pg.data[offset_within_page] == old_byte {
+                                                // no longer an edit
+                                                pg.edits.remove(&offset_within_page);
+                                            } else {
+                                                pg.edits.insert(offset_within_page, old_byte);
+                                            }
                                         }
                                     }
                                 }
