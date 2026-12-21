@@ -397,8 +397,38 @@ impl App {
                             }
                         }
                     }
-                    AppEvent::NextPage => todo!(),
-                    AppEvent::PreviousPage => todo!(),
+                    AppEvent::NextPage => {
+                        if let Some(active) = self.active_workspace {
+                            let workspace = &mut self.workspaces[active];
+                            if let Some(view) = &mut workspace.view {
+                                let initial_offset = view.offset;
+                                let new_offset =
+                                    view.offset.saturating_add(view.num_visible_bytes());
+                                let diff = new_offset - initial_offset;
+                                let mut new_cursor = workspace.cursor.saturating_add(diff);
+                                if new_cursor > workspace.file_len() {
+                                    new_cursor = workspace.file_len();
+                                }
+
+                                workspace.navigate_to(new_cursor);
+                                workspace.view.as_mut().unwrap().offset = new_offset;
+                            }
+                        }
+                    }
+                    AppEvent::PreviousPage => {
+                        if let Some(active) = self.active_workspace {
+                            let workspace = &mut self.workspaces[active];
+                            if let Some(view) = &mut workspace.view {
+                                let initial_offset = view.offset;
+                                let new_offset =
+                                    view.offset.saturating_sub(view.num_visible_bytes());
+                                let diff = initial_offset - new_offset;
+                                let new_cursor = workspace.cursor.saturating_sub(diff);
+                                workspace.navigate_to(new_cursor);
+                                workspace.view.as_mut().unwrap().offset = new_offset;
+                            }
+                        }
+                    }
                     AppEvent::Write(n) => {
                         if let Some(active) = self.active_workspace {
                             let workspace = &mut self.workspaces[active];
